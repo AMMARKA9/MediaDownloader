@@ -49,8 +49,8 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Build APK (Release, per ABI)
-        run: flutter build apk --release --split-per-abi
+      - name: Build APK (Release, arm64 only)
+        run: flutter build apk --release --target-platform android-arm64 --split-per-abi
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
