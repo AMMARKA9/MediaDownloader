@@ -1,0 +1,59 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.0'
+          channel: 'stable'
+          cache: true
+
+      # Generate the parts of the Android project that Flutter owns (Gradle wrapper,
+      # launcher icons, local.properties) WITHOUT overwriting our own files in android/.
+      - name: Scaffold missing Android files
+        run: |
+          flutter create --platforms=android --org com.mediadl --project-name video_downloader_pro --no-pub /tmp/scaffold
+          rsync -a --ignore-existing /tmp/scaffold/android/ android/
+          find android -name "*.gradle.kts" -delete
+          rm -rf android/app/src/main/kotlin/com/mediadl/video_downloader_pro
+          chmod +x android/gradlew
+
+      - name: Ensure signing key exists
+        run: |
+          if [ ! -f android/app/release.jks ]; then
+            keytool -genkeypair -keystore android/app/release.jks -alias mediadl \
+              -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass mediadl2026 -keypass mediadl2026 \
+              -dname "CN=MediaDownloader, O=MediaDL, C=SA"
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build APK (Release, per ABI)
+        run: flutter build apk --release --split-per-abi
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaDownloader-APK
+          path: build/app/outputs/flutter-apk/*.apk
