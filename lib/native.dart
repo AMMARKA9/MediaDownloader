@@ -9,6 +9,7 @@ class MediaInfo {
   final bool isPlaylist;
   final int count;
   final List<int> heights;
+  final String infoId;
 
   MediaInfo({
     required this.title,
@@ -18,6 +19,7 @@ class MediaInfo {
     required this.isPlaylist,
     required this.count,
     required this.heights,
+    required this.infoId,
   });
 
   factory MediaInfo.fromMap(Map<String, dynamic> m) => MediaInfo(
@@ -30,6 +32,7 @@ class MediaInfo {
         heights: ((m['heights'] as List?) ?? const [])
             .map((e) => (e as num).toInt())
             .toList(),
+        infoId: (m['infoId'] ?? '') as String,
       );
 }
 
@@ -37,17 +40,25 @@ class JobState {
   final String id;
   final String title;
   final String state; // queued | running | done | error | cancelled
+  final String stage; // queued | engine | extract | download | merge | save
   final double progress;
   final String message;
   final bool isAudio;
+  final int startedAt;
+  final int endedAt;
+  final String timings;
 
   JobState({
     required this.id,
     required this.title,
     required this.state,
+    required this.stage,
     required this.progress,
     required this.message,
     required this.isAudio,
+    required this.startedAt,
+    required this.endedAt,
+    required this.timings,
   });
 
   bool get finished => state == 'done' || state == 'error' || state == 'cancelled';
@@ -56,9 +67,13 @@ class JobState {
         id: m['id'] as String,
         title: (m['title'] ?? '') as String,
         state: (m['state'] ?? 'queued') as String,
+        stage: (m['stage'] ?? 'queued') as String,
         progress: (m['progress'] as num?)?.toDouble() ?? 0.0,
         message: (m['message'] ?? '') as String,
         isAudio: (m['isAudio'] ?? false) as bool,
+        startedAt: (m['startedAt'] as num?)?.toInt() ?? 0,
+        endedAt: (m['endedAt'] as num?)?.toInt() ?? 0,
+        timings: (m['timings'] ?? '') as String,
       );
 }
 
@@ -125,6 +140,7 @@ class Native {
     required String quality,
     required bool noPlaylist,
     required String title,
+    required String infoId,
   }) async {
     final id = await _m.invokeMethod<String>('download', {
       'url': url,
@@ -132,6 +148,7 @@ class Native {
       'quality': quality,
       'noPlaylist': noPlaylist,
       'title': title,
+      'infoId': infoId,
     });
     return id!;
   }
@@ -165,6 +182,31 @@ class Native {
 
   static Future<String> engineStatus() async =>
       (await _m.invokeMethod<String>('engineStatus')) ?? 'loading';
+
+  static Future<String> engineVersion() async =>
+      (await _m.invokeMethod<String>('engineVersion')) ?? '';
+
+  /// Returns {status, version}.
+  static Future<Map<String, dynamic>> updateEngine() async {
+    final r = await _m
+        .invokeMethod<Map>('updateEngine')
+        .timeout(const Duration(seconds: 120));
+    return Map<String, dynamic>.from(r!);
+  }
+
+  static Future<Map<String, dynamic>> getSettings() async {
+    final r = await _m.invokeMethod<Map>('getSettings');
+    return Map<String, dynamic>.from(r ?? const {});
+  }
+
+  static Future<void> setSetting(String key, Object? value) =>
+      _m.invokeMethod('setSetting', {'key': key, 'value': value});
+
+  static Future<int> cacheSize() async =>
+      ((await _m.invokeMethod<num>('cacheSize')) ?? 0).toInt();
+
+  static Future<int> clearCache() async =>
+      ((await _m.invokeMethod<num>('clearCache')) ?? 0).toInt();
 
   static Future<void> requestNotifPermission() =>
       _m.invokeMethod('requestNotifPermission');

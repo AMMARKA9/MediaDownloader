@@ -52,6 +52,7 @@ class MainActivity : FlutterActivity() {
         val m = Regex("""https?://\S+""").find(text) ?: return null
         val url = m.value.trimEnd(')', ']', '.', ',', '"', '\'')
         pendingSharedUrl = url
+        i.action = null
         return url
     }
 
@@ -72,7 +73,8 @@ class MainActivity : FlutterActivity() {
                     call.argument<Boolean>("isAudio") ?: false,
                     call.argument<String>("quality") ?: "best",
                     call.argument<Boolean>("noPlaylist") ?: false,
-                    call.argument<String>("title") ?: ""
+                    call.argument<String>("title") ?: "",
+                    call.argument<String>("infoId") ?: ""
                 )
                 result.success(id)
             }
@@ -102,6 +104,19 @@ class MainActivity : FlutterActivity() {
                 result.success(u)
             }
             "engineStatus" -> result.success(Engine.status())
+            "engineVersion" -> result.success(DownloadCenter.engineVersion())
+            "updateEngine" -> DownloadCenter.updateEngine { map, err ->
+                runOnUiThread {
+                    if (map != null) result.success(map) else result.error("UPDATE", err, null)
+                }
+            }
+            "getSettings" -> result.success(Settings.all(this))
+            "setSetting" -> {
+                Settings.set(this, call.argument<String>("key") ?: "", call.argument<Any>("value"))
+                result.success(null)
+            }
+            "cacheSize" -> result.success(DownloadCenter.cacheSize())
+            "clearCache" -> result.success(DownloadCenter.clearCache())
             "requestNotifPermission" -> {
                 if (Build.VERSION.SDK_INT >= 33 &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED

@@ -4,12 +4,10 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- arrow head -->
     <path
-        android:fillColor="#E3CFA0"
+        android:fillColor="#B9A372"
         android:pathData="M54,70 L36,50 L46,50 L46,34 L62,34 L62,50 L72,50 Z" />
-    <!-- tray -->
     <path
-        android:fillColor="#BFA26E"
+        android:fillColor="#B9A372"
         android:pathData="M34,74 L74,74 L74,80 L34,80 Z" />
 </vector>

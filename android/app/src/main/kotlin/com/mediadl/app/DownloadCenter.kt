@@ -17,12 +17,13 @@ import androidx.core.content.ContextCompat
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import io.flutter.plugin.common.EventChannel
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /** Pushes events to Flutter (always on the main thread). */
 object EventHub {
@@ -41,16 +42,37 @@ object DownloadCenter {
     const val CH_DONE = "done"
     const val ACTION_CANCEL_ALL = "com.mediadl.app.CANCEL_ALL"
     private const val REL_ROOT = "Download/MediaDownloader"
+    private const val INFO_MAX_AGE_MS = 90L * 60 * 1000
 
     private lateinit var app: Context
-    private val pool = Executors.newFixedThreadPool(3)
+    private val pool = Executors.newCachedThreadPool()
     private val jobs = ConcurrentHashMap<String, DlJob>()
+
+    // Concurrency gate: at most `limit` downloads run at once (user setting).
+    private val lock = ReentrantLock()
+    private val cond = lock.newCondition()
+    private var running = 0
+
+    @Volatile
+    private var limit = 2
+
     private val itemRegex = Regex("""Downloading item (\d+) of (\d+)""")
     private val skipExt = setOf(
         "part", "ytdl", "temp", "tmp", "json", "jpg", "jpeg", "png", "webp",
         "vtt", "srt", "description", "lrc"
     )
+    private val fmtPart = Regex("""\.f(\d+|hls|dash|http)[\w-]*\.\w+$""")
+    private val streamRegex = Regex("""Downloading \d+ format\(s\): (\S+)""")
+    private val svcLock = Any()
     private val audioExt = setOf("mp3", "m4a", "opus", "ogg", "aac", "wav", "flac", "weba")
+    private val stageOrder = listOf("engine", "extract", "download", "merge", "save")
+    private val stageNames = mapOf(
+        "engine" to "تهيئة",
+        "extract" to "استخراج",
+        "download" to "تنزيل",
+        "merge" to "دمج",
+        "save" to "حفظ"
+    )
 
     class DlJob(
         val id: String,
@@ -58,31 +80,54 @@ object DownloadCenter {
         val isAudio: Boolean,
         val quality: String,
         val noPlaylist: Boolean,
+        val infoId: String,
         var title: String
     ) {
         @Volatile var state = "queued"
+        @Volatile var stage = "queued"
         @Volatile var progress = 0.0
         @Volatile var message = "في قائمة الانتظار"
         @Volatile var cancelled = false
         @Volatile var index = 1
         @Volatile var total = 1
         @Volatile var itemBest = 0.0
+        @Volatile var streams = 1
+        @Volatile var dest = 0
         @Volatile var lastEmit = 0L
+        @Volatile var startedAt = 0L
+        @Volatile var endedAt = 0L
+        @Volatile var stageStart = 0L
+        val timings = ConcurrentHashMap<String, Long>()
+
+        fun timingsText(): String {
+            val parts = ArrayList<String>()
+            for (s in stageOrder) {
+                val ms = timings[s] ?: continue
+                val sec = ms / 1000
+                parts.add((stageNames[s] ?: s) + " " + (if (sec < 1) "أقل من 1" else sec.toString()) + "ث")
+            }
+            return parts.joinToString(" • ")
+        }
 
         fun toMap(): Map<String, Any?> = mapOf(
             "id" to id,
             "title" to title,
             "state" to state,
+            "stage" to stage,
             "progress" to progress,
             "message" to message,
             "isAudio" to isAudio,
             "index" to index,
-            "total" to total
+            "total" to total,
+            "startedAt" to startedAt,
+            "endedAt" to endedAt,
+            "timings" to timingsText()
         )
     }
 
     fun attach(ctx: Context) {
         app = ctx.applicationContext
+        limit = Settings.maxConcurrent(app)
         val nm = app.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_PROGRESS, "التنزيلات الجارية", NotificationManager.IMPORTANCE_LOW)
@@ -90,6 +135,52 @@ object DownloadCenter {
         nm.createNotificationChannel(
             NotificationChannel(CH_DONE, "اكتمال التنزيل", NotificationManager.IMPORTANCE_DEFAULT)
         )
+        try {
+            val now = System.currentTimeMillis()
+            infoDir().listFiles()?.forEach { if (now - it.lastModified() > 2L * 60 * 60 * 1000) it.delete() }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setLimit(n: Int) {
+        lock.lock()
+        try {
+            limit = n
+            cond.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun acquire(job: DlJob): Boolean {
+        lock.lock()
+        try {
+            while (running >= limit) {
+                if (job.cancelled) return false
+                cond.await(500, TimeUnit.MILLISECONDS)
+            }
+            if (job.cancelled) return false
+            running++
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun release() {
+        lock.lock()
+        try {
+            running--
+            cond.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private fun infoDir(): File {
+        val d = File(app.cacheDir, "info")
+        d.mkdirs()
+        return d
     }
 
     // ---------------------------------------------------------------- analyze
@@ -108,6 +199,10 @@ object DownloadCenter {
         return ""
     }
 
+    /**
+     * One yt-dlp run extracts everything we need. For a single video the raw JSON is cached on disk
+     * and later passed to the download via --load-info-json, so the slow extraction happens only once.
+     */
     fun analyze(url: String, noPlaylist: Boolean, cb: (Map<String, Any?>?, String?) -> Unit) {
         pool.execute {
             try {
@@ -120,7 +215,8 @@ object DownloadCenter {
                 req.addOption(if (noPlaylist) "--no-playlist" else "--yes-playlist")
                 req.addOption("--socket-timeout", "20")
                 val resp = YoutubeDL.getInstance().execute(req, "analyze-" + UUID.randomUUID()) { _, _, _ -> }
-                val j = JSONObject(resp.out.trim())
+                val raw = resp.out.trim()
+                val j = JSONObject(raw)
 
                 val isPlaylist = str(j, "_type") == "playlist"
                 val entries = j.optJSONArray("entries")
@@ -138,6 +234,15 @@ object DownloadCenter {
                         if (h > 0 && vc != "none") heights.add(h)
                     }
                 }
+                var infoId = ""
+                if (!isPlaylist) {
+                    try {
+                        val id = UUID.randomUUID().toString()
+                        File(infoDir(), "$id.json").writeText(raw)
+                        infoId = id
+                    } catch (_: Throwable) {
+                    }
+                }
                 val uploader = str(j, "uploader").ifEmpty { str(j, "channel") }
                 val map = HashMap<String, Any?>()
                 map["title"] = str(j, "title").ifEmpty { url }
@@ -147,6 +252,7 @@ object DownloadCenter {
                 map["isPlaylist"] = isPlaylist
                 map["count"] = entries?.length() ?: 0
                 map["heights"] = heights.descendingSet().toList()
+                map["infoId"] = infoId
                 cb(map, null)
             } catch (e: Throwable) {
                 cb(null, friendly(e))
@@ -156,26 +262,36 @@ object DownloadCenter {
 
     // --------------------------------------------------------------- download
 
-    fun enqueue(url: String, isAudio: Boolean, quality: String, noPlaylist: Boolean, title: String): String {
-        val job = DlJob(UUID.randomUUID().toString(), url, isAudio, quality, noPlaylist, title.ifEmpty { url })
-        jobs[job.id] = job
-        try {
-            ContextCompat.startForegroundService(app, Intent(app, DownloadService::class.java))
-        } catch (_: Throwable) {
+    fun enqueue(
+        url: String,
+        isAudio: Boolean,
+        quality: String,
+        noPlaylist: Boolean,
+        title: String,
+        infoId: String
+    ): String {
+        val job = DlJob(UUID.randomUUID().toString(), url, isAudio, quality, noPlaylist, infoId, title.ifEmpty { url })
+        synchronized(svcLock) {
+            jobs[job.id] = job
+            try {
+                ContextCompat.startForegroundService(app, Intent(app, DownloadService::class.java))
+            } catch (_: Throwable) {
+            }
         }
         push(job, true)
         pool.execute { run(job) }
         return job.id
     }
 
-    private fun buildRequest(job: DlJob, tmp: File): YoutubeDLRequest {
+    private fun buildRequest(job: DlJob, tmp: File, infoFile: File?): YoutubeDLRequest {
         val r = YoutubeDLRequest(job.url)
+        if (infoFile != null) r.addOption("--load-info-json", infoFile.absolutePath)
         r.addOption("-o", File(tmp, "%(playlist_index&{} - |)s%(title).100B.%(ext)s").absolutePath)
         r.addOption("--newline")
         r.addOption("--no-warnings")
         r.addOption("--no-mtime")
         r.addOption("--embed-metadata")
-        r.addOption("-N", "4")
+        r.addOption("-N", "8")
         r.addOption("--retries", "5")
         r.addOption("--fragment-retries", "5")
         r.addOption("--socket-timeout", "30")
@@ -200,14 +316,52 @@ object DownloadCenter {
         return r
     }
 
+    private fun attempt(job: DlJob, tmp: File, infoFile: File?): Throwable? {
+        return try {
+            YoutubeDL.getInstance().execute(buildRequest(job, tmp, infoFile), job.id) { p, eta, line ->
+                onProgress(job, p.toDouble(), eta.toLong(), line)
+            }
+            null
+        } catch (e: Throwable) {
+            e
+        }
+    }
+
+    private fun isOutput(f: File): Boolean {
+        if (!f.isFile || f.length() <= 0L) return false
+        val ext = f.extension.lowercase()
+        return ext !in skipExt && !ext.startsWith("part") && !fmtPart.containsMatchIn(f.name)
+    }
+
+    private fun hasOutput(tmp: File): Boolean = tmp.walkTopDown().any { isOutput(it) }
+
+    private fun setStage(job: DlJob, st: String) {
+        if (job.stage == st) return
+        val now = SystemClock.elapsedRealtime()
+        closeStage(job, now)
+        job.stage = st
+        job.stageStart = now
+    }
+
+    private fun closeStage(job: DlJob, now: Long = SystemClock.elapsedRealtime()) {
+        if (job.stageStart > 0L && job.stage in stageOrder) {
+            job.timings[job.stage] = (job.timings[job.stage] ?: 0L) + (now - job.stageStart)
+        }
+        job.stageStart = 0L
+    }
+
     private fun run(job: DlJob) {
         val tmp = File(app.cacheDir, "dl/" + job.id)
+        var gated = false
         try {
-            if (job.cancelled) {
+            if (!acquire(job)) {
                 finishJob(job, "cancelled", "تم الإلغاء")
                 return
             }
+            gated = true
+            job.startedAt = System.currentTimeMillis()
             job.state = "running"
+            setStage(job, "engine")
             job.message = "جاري تهيئة المحرك…"
             push(job, true)
             Engine.await()
@@ -217,18 +371,35 @@ object DownloadCenter {
                 return
             }
             tmp.mkdirs()
-            var failure: Throwable? = null
-            try {
-                YoutubeDL.getInstance().execute(buildRequest(job, tmp), job.id) { p, eta, line ->
-                    onProgress(job, p.toDouble(), eta.toLong(), line)
-                }
-            } catch (e: Throwable) {
-                failure = e
+            setStage(job, "extract")
+            job.message = "جاري استخراج الروابط…"
+            push(job, true)
+
+            val cached = if (job.infoId.isNotEmpty()) File(infoDir(), job.infoId + ".json") else null
+            val infoFile = cached?.takeIf {
+                it.exists() && System.currentTimeMillis() - it.lastModified() < INFO_MAX_AGE_MS
             }
             if (job.cancelled) {
                 finishJob(job, "cancelled", "تم الإلغاء")
                 return
             }
+            var failure = attempt(job, tmp, infoFile)
+            if (!job.cancelled && failure != null && infoFile != null && !hasOutput(tmp)) {
+                // Cached info may have expired: retry with a fresh extraction.
+                tmp.deleteRecursively()
+                tmp.mkdirs()
+                job.itemBest = 0.0
+                job.progress = 0.0
+                setStage(job, "extract")
+                job.message = "إعادة المحاولة باستخراج جديد…"
+                push(job, true)
+                failure = attempt(job, tmp, null)
+            }
+            if (job.cancelled) {
+                finishJob(job, "cancelled", "تم الإلغاء")
+                return
+            }
+            setStage(job, "save")
             job.message = "جاري الحفظ في مجلد التنزيلات…"
             job.progress = 0.99
             push(job, true)
@@ -243,10 +414,14 @@ object DownloadCenter {
         } catch (e: Throwable) {
             finishJob(job, "error", friendly(e))
         } finally {
+            if (gated) release()
             try { tmp.deleteRecursively() } catch (_: Throwable) {}
-            jobs.remove(job.id)
-            if (activeCount() == 0) {
-                try { app.stopService(Intent(app, DownloadService::class.java)) } catch (_: Throwable) {}
+            synchronized(svcLock) {
+                jobs.remove(job.id)
+                if (activeCount() == 0) {
+                    try { app.stopService(Intent(app, DownloadService::class.java)) } catch (_: Throwable) {}
+                    try { app.getSystemService(NotificationManager::class.java).cancel(FG_ID) } catch (_: Throwable) {}
+                }
             }
         }
     }
@@ -256,16 +431,28 @@ object DownloadCenter {
             job.index = it.groupValues[1].toInt()
             job.total = it.groupValues[2].toInt()
             job.itemBest = 0.0
+            job.dest = 0
+            job.streams = 1
         }
+        streamRegex.find(line)?.let { job.streams = if (it.groupValues[1].contains('+')) 2 else 1 }
+        if (line.contains("[download] Destination:")) job.dest++
         if (line.contains("[Merger]") || line.contains("[ExtractAudio]") ||
             line.contains("[VideoConvertor]") || line.contains("[Metadata]")
         ) {
+            setStage(job, "merge")
             job.message = "جاري المعالجة والدمج…"
             push(job, true)
             return
         }
+        if (p >= 0 || line.contains("[download] Destination")) {
+            if (job.stage == "extract" || job.stage == "engine") {
+                setStage(job, "download")
+                push(job, true)
+            }
+        }
         if (p >= 0) {
-            job.itemBest = maxOf(job.itemBest, p / 100.0)
+            val frac = ((maxOf(job.dest, 1) - 1) + p / 100.0) / maxOf(job.streams, 1)
+            job.itemBest = maxOf(job.itemBest, minOf(1.0, frac))
             val total = maxOf(job.total, 1)
             job.progress = minOf(0.98, ((job.index - 1) + job.itemBest) / total)
             val pct = (job.itemBest * 100).toInt()
@@ -286,6 +473,8 @@ object DownloadCenter {
     fun cancel(id: String) {
         val job = jobs[id] ?: return
         job.cancelled = true
+        lock.lock()
+        try { cond.signalAll() } finally { lock.unlock() }
         try { YoutubeDL.getInstance().destroyProcessById(id) } catch (_: Throwable) {}
     }
 
@@ -297,6 +486,38 @@ object DownloadCenter {
         jobs.values.filter { it.state == "queued" || it.state == "running" }.map { it.toMap() }
 
     fun activeCount(): Int = jobs.values.count { it.state == "queued" || it.state == "running" }
+
+    // ----------------------------------------------------- engine / cache tools
+
+    fun updateEngine(cb: (Map<String, Any?>?, String?) -> Unit) {
+        pool.execute {
+            try {
+                if (activeCount() > 0) throw IllegalStateException("أوقف التنزيلات الجارية أولاً ثم حدّث المحرك")
+                Engine.await()
+                Engine.updating = true
+                val status = try { Updater.update(app) } finally { Engine.updating = false }
+                cb(mapOf("status" to status, "version" to (Updater.version(app) ?: "")), null)
+            } catch (e: Throwable) {
+                cb(null, friendly(e))
+            }
+        }
+    }
+
+    fun engineVersion(): String = try { Updater.version(app) ?: "" } catch (_: Throwable) { "" }
+
+    private fun dirSize(d: File): Long =
+        if (!d.exists()) 0L else d.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    fun cacheSize(): Long = dirSize(File(app.cacheDir, "dl")) + dirSize(infoDir())
+
+    fun clearCache(): Long {
+        val before = cacheSize()
+        try { infoDir().deleteRecursively() } catch (_: Throwable) {}
+        if (activeCount() == 0) {
+            try { File(app.cacheDir, "dl").deleteRecursively() } catch (_: Throwable) {}
+        }
+        return maxOf(0L, before - cacheSize())
+    }
 
     // ----------------------------------------------------------------- saving
 
@@ -320,7 +541,7 @@ object DownloadCenter {
 
     private fun saveFiles(job: DlJob, tmp: File): Int {
         val files = tmp.walkTopDown()
-            .filter { it.isFile && it.length() > 0 && it.extension.lowercase() !in skipExt }
+            .filter { isOutput(it) }
             .sortedBy { it.name }
             .toList()
         val folder = if (files.size > 1) REL_ROOT + "/" + sanitize(job.title) else REL_ROOT
@@ -401,6 +622,8 @@ object DownloadCenter {
     }
 
     private fun finishJob(job: DlJob, state: String, message: String) {
+        closeStage(job)
+        job.endedAt = System.currentTimeMillis()
         job.state = state
         job.message = message
         if (state == "done") job.progress = 1.0
