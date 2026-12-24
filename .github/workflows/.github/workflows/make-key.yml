@@ -1,0 +1,12 @@
+name: Make signing key (run once)
+on: workflow_dispatch
+jobs:
+  key:
+    runs-on: ubuntu-latest
+    env:
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - run: keytool -genkeypair -keystore k.jks -alias tanzil -keyalg RSA -keysize 2048 -validity 10000 -storepass "$KEY_PASSWORD" -keypass "$KEY_PASSWORD" -dname CN=Tanzil
+      - run: base64 -w0 k.jks > KEYSTORE_BASE64.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: signing-key, path: KEYSTORE_BASE64.txt, retention-days: 1 }
